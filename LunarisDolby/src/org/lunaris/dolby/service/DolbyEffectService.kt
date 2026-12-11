@@ -141,7 +141,13 @@ class DolbyEffectService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        repository.applySavedState()
+        try {
+            repository.applySavedState()
+        } catch (e: Exception) {
+            // Restoring the profile can still fail while audioserver is coming back; keep the
+            // service alive so the next device or playback callback retries.
+            Log.e(TAG, "Failed to apply saved Dolby state", e)
+        }
         return START_STICKY
     }
 
