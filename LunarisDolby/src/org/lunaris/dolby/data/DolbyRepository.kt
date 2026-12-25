@@ -124,7 +124,8 @@ class DolbyRepository(private val context: Context) : AutoCloseable {
         }
     }
 
-    fun applySavedState() {
+    /** Returns false if the effect is not available yet and the caller should try again. */
+    fun applySavedState(): Boolean {
         checkEffect()
         val enabled = defaultPrefs.getBoolean(DolbyConstants.PREF_ENABLE, false)
         try {
@@ -139,12 +140,13 @@ class DolbyRepository(private val context: Context) : AutoCloseable {
                 dolbyEffect.dsOn = enabled
             } catch (e2: Exception) {
                 Log.e(TAG, "Dolby effect not available: ${e2.message}")
-                return
+                return false
             }
         }
         if (enabled) {
             restoreSavedProfileIfNeeded()
         }
+        return true
     }
 
     private fun checkIsOnSpeaker(): Boolean {

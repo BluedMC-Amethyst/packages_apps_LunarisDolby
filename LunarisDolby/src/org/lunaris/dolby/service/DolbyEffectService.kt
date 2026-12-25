@@ -11,7 +11,6 @@ import android.content.Intent
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
-import android.media.AudioPlaybackConfiguration
 import android.os.Handler
 import android.content.SharedPreferences
 import android.os.IBinder
@@ -52,12 +51,35 @@ class DolbyEffectService : Service() {
         }
     }
 
-    private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
-        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
-            val isActive = configs?.any { it.isActive } == true
-            if (isActive) {
-                repository.applySavedState()
-            }
+    // The effect keeps its settings while audioserver is alive, so they only need to be sent
+    // again after a restart. Do not re-apply them on playback changes: that reconfigures the DSP
+    // each time any app starts a sound and cuts out short prompts such as navigation voices.
+    private val audioServerCallback = object : AudioManager.AudioServerStateCallback() {
+        override fun onAudioServerUp() {
+            Log.d(TAG, "Audioserver restarted, restoring Dolby state")
+            applySavedStateWithRetry()
+        }
+    }
+
+    private var retriesLeft = 0
+    private val retryRunnable = Runnable { tryApplySavedState() }
+
+    private fun applySavedStateWithRetry() {
+        handler.removeCallbacks(retryRunnable)
+        retriesLeft = MAX_RETRIES
+        tryApplySavedState()
+    }
+
+    private fun tryApplySavedState() {
+        val applied = try {
+            repository.applySavedState()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to apply saved Dolby state", e)
+            false
+        }
+        if (!applied && retriesLeft > 0) {
+            retriesLeft--
+            handler.postDelayed(retryRunnable, RETRY_DELAY_MS)
         }
     }
 
@@ -71,22 +93,28 @@ class DolbyEffectService : Service() {
             if (isDeviceStateMemoryEnabled) {
                 val key = deviceStateManager.deviceKey(currentDevice)
                 val restored = deviceStateManager.restoreSnapshot(key, repository)
-                if (!restored) repository.applySavedState()
+                if (!restored) applySavedStateWithRetry()
             } else {
-                repository.applySavedState()
+                applySavedStateWithRetry()
             }
         } else {
-            repository.applySavedState()
+            applySavedStateWithRetry()
         }
 
         audioManager.registerAudioDeviceCallback(audioDeviceCallback, handler)
-        audioManager.registerAudioPlaybackCallback(playbackCallback, handler)
+        audioManager.setAudioServerStateCallback(mainExecutor, audioServerCallback)
         Log.d(TAG, "Dolby effect service created")
     }
 
     private fun handleDeviceChange() {
         val newDevice = getCurrentOutputDevice()
         val oldDevice = previousActiveDevice
+
+        // Devices come and go without the active output changing; the effect is still set up then.
+        if (oldDevice != null && oldDevice.id == newDevice?.id) {
+            repository.updateSpeakerState()
+            return
+        }
 
         if (oldDevice != null) {
             if (isDeviceStateMemoryEnabled) {
@@ -103,16 +131,16 @@ class DolbyEffectService : Service() {
                 val restored = deviceStateManager.restoreSnapshot(newKey, repository)
                 if (!restored) {
                     Log.d(TAG, "First time device, applying saved state as base")
-                    repository.applySavedState()
+                    applySavedStateWithRetry()
                 }
             } else {
                 Log.d(TAG, "Device state memory disabled, applying saved state")
-                repository.applySavedState()
+                applySavedStateWithRetry()
             }
             previousActiveDevice = newDevice
         } else {
             repository.updateSpeakerState()
-            repository.applySavedState()
+            applySavedStateWithRetry()
             previousActiveDevice = null
         }
     }
@@ -141,13 +169,8 @@ class DolbyEffectService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        try {
-            repository.applySavedState()
-        } catch (e: Exception) {
-            // Restoring the profile can still fail while audioserver is coming back; keep the
-            // service alive so the next device or playback callback retries.
-            Log.e(TAG, "Failed to apply saved Dolby state", e)
-        }
+        // Can still fail while audioserver is coming back; this retries instead of crashing.
+        applySavedStateWithRetry()
         return START_STICKY
     }
 
@@ -160,7 +183,7 @@ class DolbyEffectService : Service() {
             }
         }
         audioManager.unregisterAudioDeviceCallback(audioDeviceCallback)
-        audioManager.unregisterAudioPlaybackCallback(playbackCallback)
+        audioManager.clearAudioServerStateCallback()
         handler.removeCallbacksAndMessages(null)
         Log.d(TAG, "Dolby effect service destroyed")
     }
@@ -169,6 +192,8 @@ class DolbyEffectService : Service() {
 
     companion object {
         private const val TAG = "DolbyEffectService"
+        private const val MAX_RETRIES = 5
+        private const val RETRY_DELAY_MS = 2000L
 
         fun start(context: Context) {
             val intent = Intent(context, DolbyEffectService::class.java)
